@@ -179,14 +179,43 @@ export function appendTeamEvent(workspaceRoot, { type, taskId = null, payload = 
   return { event: evt, state };
 }
 
+function parseOrcaPayload(msg) {
+  let payload = {};
+  if (typeof msg?.payload === 'string') {
+    try {
+      const parsed = JSON.parse(msg.payload);
+      if (parsed && typeof parsed === 'object') payload = parsed;
+    } catch {}
+  } else if (msg?.payload && typeof msg.payload === 'object') {
+    payload = msg.payload;
+  }
+
+  return {
+    dispatchId:
+      payload.dispatchId ||
+      msg?.dispatchId ||
+      msg?.fromDispatchId ||
+      msg?.sender?.dispatchId ||
+      null,
+    taskId: payload.taskId || msg?.taskId || null,
+    outcome: payload.outcome || msg?.outcome || null,
+    gateId: payload.gateId || msg?.gateId || null,
+    reportPath: payload.reportPath || msg?.reportPath || null
+  };
+}
+
+export { parseOrcaPayload };
+
 function findActiveTaskByDispatchOrOrcaTask(state, { dispatchId, orcaTaskId }) {
-  const tasks = Object.values(state.tasks || {});
+  const activeTasks = Object.values(state.tasks || {}).filter((t) =>
+    ['PENDING', 'RUNNING', 'AWAITING_APPROVAL'].includes(t.status)
+  );
   if (dispatchId) {
-    const byDisp = tasks.find((t) => t.orcaDispatchId === dispatchId);
+    const byDisp = activeTasks.find((t) => t.orcaDispatchId === dispatchId);
     if (byDisp) return byDisp;
   }
   if (orcaTaskId) {
-    const byTask = tasks.find((t) => t.orcaTaskId === orcaTaskId);
+    const byTask = activeTasks.find((t) => t.orcaTaskId === orcaTaskId);
     if (byTask) return byTask;
   }
   return null;
@@ -207,11 +236,6 @@ async function finalizeSettledWorkerTask({
     cwd: workspaceRoot,
     signal
   });
-
-  // Immediately release the Orca worker terminal so zero zombie terminals linger!
-  if (task.orcaDispatchId) {
-    await releaseTeamWorker(task.orcaDispatchId, { cwd: workspaceRoot, signal });
-  }
 
   // Post-Settle Config-Sandwich TOCTOU Check (`t1`, Red-Team `锋` R1/R2 Deep Fix):
   // If this worker used a `config-inferred` CLI (`pi`/`kimi`/`dsh`/`opencode`), re-read the live
@@ -269,11 +293,29 @@ async function finalizeSettledWorkerTask({
     settledGit.fpDiff?.hasExecutableTamper || task.hasUnmergeableExecutableTamper
   );
 
+  const mustReleaseImmediately = Boolean(
+    hasUnmergeableExecutableTamper ||
+      (settledGit.fpDiff && !settledGit.fpDiff.ok) ||
+      workerExitError ||
+      configDriftedDuringRun ||
+      settledGit.readonlyDirtiedFiles?.length > 0 ||
+      task.type === 'review'
+  );
+
+  if (task.orcaDispatchId && mustReleaseImmediately) {
+    await releaseTeamWorker(task.orcaDispatchId, { cwd: workspaceRoot, signal });
+  }
+
+  const sessionReusable = !mustReleaseImmediately && Boolean(task.orcaDispatchId);
+  const sessionKey = `${task.cli || ''}|${task.model || ''}|${task.effort || ''}`;
+
   const effectiveTaskView = {
     ...task,
     familyConfidence: effectiveFamilyConfidence,
     writerFamilies: effectiveWriterFamilies,
-    hasUnmergeableExecutableTamper
+    hasUnmergeableExecutableTamper,
+    sessionReusable,
+    sessionKey
   };
 
   const { referencePath, compactSummary, reference } = buildAndSaveTaskReference({
@@ -303,6 +345,9 @@ async function finalizeSettledWorkerTask({
       familyConfidence: effectiveFamilyConfidence,
       writerFamilies: effectiveWriterFamilies,
       hasUnmergeableExecutableTamper,
+      sessionReusable,
+      sessionKey,
+      agentWait: null,
       risk: reference.risk,
       referencePath,
       compactSummary,
@@ -353,9 +398,20 @@ export async function reconcileWorkspace(
   );
 
   if (state.orca?.coordinatorHandle && activeTasks.length > 0) {
-    const checkArgs = ['orchestration', 'check', `--for=${state.orca.coordinatorHandle}`, '--ack'];
+    const checkArgs = [
+      'orchestration',
+      'check',
+      '--environment=local',
+      `--terminal=${state.orca.coordinatorHandle}`,
+      ...(state.orca.orcaRunId ? [`--run=${state.orca.orcaRunId}`] : []),
+      '--full'
+    ];
     if (waitMs > 0) {
-      checkArgs.push('--wait', `--timeout-ms=${Math.max(200, Math.min(waitMs, 55_000))}`);
+      checkArgs.push(
+        '--wait',
+        `--timeout-ms=${Math.max(200, Math.min(waitMs, 55_000))}`,
+        '--types=worker_done,question,escalation,decision_gate'
+      );
     }
 
     const checkRes = await execOrca(checkArgs, {
@@ -371,8 +427,9 @@ export async function reconcileWorkspace(
 
     for (const msg of messages) {
       const msgType = String(msg.type || msg.kind || '').toLowerCase();
-      const dispId = msg.dispatchId || msg.fromDispatchId || msg.sender?.dispatchId || null;
-      const orcaTaskId = msg.taskId || null;
+      const parsedPayload = parseOrcaPayload(msg);
+      const dispId = parsedPayload.dispatchId;
+      const orcaTaskId = parsedPayload.taskId;
       const matchedTask = findActiveTaskByDispatchOrOrcaTask(state, {
         dispatchId: dispId,
         orcaTaskId
@@ -383,6 +440,7 @@ export async function reconcileWorkspace(
 
       if (msgType === 'question' || msgType === 'escalation' || msgType === 'decision_gate') {
         const requestId = msg.id || msg.messageId || `req_${Date.now()}`;
+        const gateId = parsedPayload.gateId || null;
         const updated = appendTeamEvent(workspaceRoot, {
           type: 'task_awaiting_approval',
           taskId: matchedTask.taskId,
@@ -390,9 +448,9 @@ export async function reconcileWorkspace(
             pendingApproval: {
               requestId,
               messageId: msg.id || msg.messageId || null,
-              gateId: msg.gateId || null,
+              gateId,
               dispatchId: matchedTask.orcaDispatchId,
-              kind: msgType === 'decision_gate' && msg.gateId ? 'gate' : 'mail',
+              kind: msgType === 'decision_gate' && gateId ? 'gate' : 'mail',
               messageType: msgType,
               body: msg.body || msg.text || msg.summary || '',
               createdAt: msg.createdAt || new Date().toISOString()
@@ -402,7 +460,11 @@ export async function reconcileWorkspace(
         state = updated.state;
       } else if (msgType === 'worker_done' || msgType === 'worker_blocked' || msgType === 'task_done') {
         const isBlockedErr =
-          msgType === 'worker_blocked' ? msg.body || msg.text || 'Worker reported blocked status' : null;
+          msgType === 'worker_blocked'
+            ? msg.body || msg.text || 'Worker reported blocked status'
+            : msgType === 'worker_done' && parsedPayload.outcome === 'failed'
+              ? msg.body || msg.text || 'Worker reported failed outcome'
+              : null;
         state = await finalizeSettledWorkerTask({
           workspaceRoot,
           state,
@@ -415,7 +477,7 @@ export async function reconcileWorkspace(
     }
   }
 
-  // Fallback inspection via `worker-show` for any task still marked RUNNING / AWAITING_APPROVAL
+  // Fallback inspection via `worker-show --full` for any task still marked RUNNING / AWAITING_APPROVAL
   const stillRunning = Object.values(state.tasks || {}).filter((t) =>
     ['RUNNING', 'AWAITING_APPROVAL'].includes(t.status)
   );
@@ -423,7 +485,7 @@ export async function reconcileWorkspace(
   for (const task of stillRunning) {
     if (!task.orcaDispatchId) continue;
     const showRes = await execOrca(
-      ['orchestration', 'worker-show', `--dispatch=${task.orcaDispatchId}`],
+      ['orchestration', 'worker-show', '--environment=local', `--dispatch=${task.orcaDispatchId}`, '--full'],
       { cwd: workspaceRoot, timeoutMs: 10_000, signal }
     );
 
@@ -443,9 +505,18 @@ export async function reconcileWorkspace(
       continue;
     }
 
-    const disp = showRes.parsed?.result?.dispatch || showRes.parsed?.result || {};
-    const rawStatus = String(disp.status || disp.state || '').toLowerCase();
-    const pendingGate = showRes.parsed?.result?.gate || disp.pendingGate || null;
+    const resVal = showRes.parsed?.result || {};
+    const disp = resVal.dispatch || resVal;
+    const workerObj = resVal.worker || {};
+    const rawStatus = String(
+      workerObj.state || disp.status || resVal.state || disp.state || ''
+    ).toLowerCase();
+    // N3 fix: NEVER treat concise `waitingOnHuman: "unknown"` as truthy! Only use `observation.agentWait`.
+    const agentWait = resVal.observation?.agentWait ?? null;
+    if (agentWait !== (task.agentWait ?? null)) {
+      state.tasks[task.taskId].agentWait = agentWait;
+    }
+    const pendingGate = resVal.gate || disp.pendingGate || null;
 
     if (pendingGate && pendingGate.id && task.status !== 'AWAITING_APPROVAL') {
       state = appendTeamEvent(workspaceRoot, {
@@ -482,7 +553,7 @@ export async function reconcileWorkspace(
         state,
         task: state.tasks[task.taskId],
         mailBody: disp.summary || '',
-        workerExitError: disp.lastError || disp.error || `Worker exited with status "${rawStatus}"`,
+        workerExitError: workerObj.lastError || disp.lastError || disp.error || `Worker exited with status "${rawStatus}"`,
         signal
       });
     }

@@ -20,6 +20,8 @@ import {
 import {
   ensureTeamCoordinator,
   execOrca,
+  releaseTeamWorker,
+  sendFollowUpTeamWorker,
   spawnTeamWorker,
   stopAndReleaseTeamWorker
 } from './orca-exec.mjs';
@@ -154,6 +156,8 @@ async function launchPreparedTask({
   taskDraft,
   attempt = 1,
   steerContext = null,
+  continueFromTask = null,
+  allowSessionReuse = true,
   signal
 }) {
   const probe = await probeCliEnvironment({ workspaceRoot, signal });
@@ -225,6 +229,7 @@ async function launchPreparedTask({
   const reportFilePath = join(paths.reportsDir, `${taskDraft.taskId}-a${attempt}.md`);
 
   try {
+    const priorOrcaRunId = state.orca?.orcaRunId ?? null;
     orcaContext = await ensureTeamCoordinator(workspaceRoot, {
       existingOrca: state.orca,
       signal
@@ -249,6 +254,7 @@ async function launchPreparedTask({
           files: taskDraft.files || [],
           targetTaskId: taskDraft.targetTaskId || null,
           reuseBranchOfTaskId: taskDraft.reuseBranchOfTaskId || null,
+          continueTaskId: taskDraft.continueTaskId || null,
           idempotencyKey: taskDraft.idempotencyKey || null,
           role: route.roleId,
           mode: route.mode,
@@ -276,26 +282,70 @@ async function launchPreparedTask({
       steerContext
     });
 
-    const spawnRes = await spawnTeamWorker({
-      orcaContext,
-      taskTitle: `[Team ${route.roleId}] ${taskDraft.title} (${taskDraft.taskId} a${attempt})`,
-      briefingText,
-      cli: route.cli,
-      model: route.requestedModelFlag,
-      effort: route.effort,
-      passModelFlag: route.passModelFlag,
-      passEffortFlag: route.passEffortFlag,
-      cwd: workspaceRoot,
-      signal
-    });
+    const briefingFilePath = join(paths.briefingsDir, `${taskDraft.taskId}-a${attempt}.md`);
+    writeFileSync(briefingFilePath, `${briefingText}\n`, 'utf8');
 
-    if (!spawnRes.ok) {
-      throw new TeamExecutionError(
-        'TEAM_ORCA_WORKER_START_FAILED',
-        `拉起 Orca Worker (${route.cli}) 失败：${spawnRes.error}`
-      );
+    const routeSessionKey = `${route.cli}|${route.model || ''}|${route.effort || ''}`;
+    const reuseEligible = Boolean(
+      allowSessionReuse &&
+        taskDraft.type !== 'review' &&
+        continueFromTask?.orcaDispatchId &&
+        continueFromTask.sessionReusable === true &&
+        !continueFromTask.hasUnmergeableExecutableTamper &&
+        !(continueFromTask.risk || []).includes('CRITICAL_GIT_OR_ENV_TAMPERED') &&
+        continueFromTask.sessionKey === routeSessionKey &&
+        priorOrcaRunId &&
+        orcaContext.orcaRunId === priorOrcaRunId
+    );
+
+    const taskTitle = `[Team ${route.roleId}] ${taskDraft.title} (${taskDraft.taskId} a${attempt})`;
+    let dispatchRes = null;
+    let sessionMode = 'fresh';
+    let followUpOfDispatchId = null;
+
+    if (reuseEligible) {
+      const followUpRes = await sendFollowUpTeamWorker({
+        orcaContext,
+        targetDispatchId: continueFromTask.orcaDispatchId,
+        subject: taskTitle,
+        briefingFilePath,
+        cwd: workspaceRoot,
+        signal
+      });
+      if (followUpRes.ok) {
+        dispatchRes = followUpRes;
+        sessionMode = followUpRes.reuseOutcome || 'follow_up';
+        followUpOfDispatchId = followUpRes.followUpOfDispatchId || continueFromTask.orcaDispatchId;
+      } else {
+        sessionMode = 'cold-start-fallback';
+      }
     }
 
+    if (!dispatchRes) {
+      const spawnRes = await spawnTeamWorker({
+        orcaContext,
+        taskTitle,
+        briefingText,
+        briefingFilePath,
+        cli: route.cli,
+        model: route.requestedModelFlag,
+        effort: route.effort,
+        passModelFlag: route.passModelFlag,
+        passEffortFlag: route.passEffortFlag,
+        cwd: workspaceRoot,
+        signal
+      });
+
+      if (!spawnRes.ok) {
+        throw new TeamExecutionError(
+          'TEAM_ORCA_WORKER_START_FAILED',
+          `拉起 Orca Worker (${route.cli}) 失败：${spawnRes.error}`
+        );
+      }
+      dispatchRes = spawnRes;
+    }
+
+    const startedAt = new Date().toISOString();
     const attemptRecord = {
       attempt,
       cli: route.cli,
@@ -304,10 +354,13 @@ async function launchPreparedTask({
       actualProviderFamily: route.actualProviderFamily,
       familyConfidence: route.familyConfidence,
       degradedFrom: route.degradedFrom,
-      orcaDispatchId: spawnRes.dispatchId,
-      orcaTaskId: spawnRes.orcaTaskId,
+      orcaDispatchId: dispatchRes.dispatchId,
+      orcaTaskId: dispatchRes.orcaTaskId,
+      sessionMode,
+      followUpOfDispatchId,
       reportFilePath,
-      startedAt: new Date().toISOString()
+      briefingFilePath,
+      startedAt
     };
 
     state = appendTeamEvent(workspaceRoot, {
@@ -324,14 +377,20 @@ async function launchPreparedTask({
         familyConfidence: route.familyConfidence,
         degradedFrom: route.degradedFrom,
         crossFamilyVerifiedAgainst: route.crossFamilyVerifiedAgainst,
-        orcaDispatchId: spawnRes.dispatchId,
-        orcaTaskId: spawnRes.orcaTaskId,
+        orcaDispatchId: dispatchRes.dispatchId,
+        orcaTaskId: dispatchRes.orcaTaskId,
+        sessionKey: routeSessionKey,
+        sessionMode,
+        followUpOfDispatchId,
+        startedAt,
+        agentWait: null,
         reportFilePath,
+        briefingFilePath,
         attemptRecord
       }
     }).state;
 
-    return state;
+    return { state, sessionMode };
   } catch (err) {
     // Roll back branch checkout to `baseBranch` and release lease on startup failure
     if (iso?.baseBranch && iso.baseBranch !== 'HEAD') {
@@ -356,25 +415,86 @@ async function promoteNextQueuedTaskIfIdle(workspaceRoot, signal) {
   if (!nextQueuedId) return state;
 
   const queuedTask = state.tasks[nextQueuedId];
-  return await launchPreparedTask({
+  const launched = await launchPreparedTask({
     workspaceRoot,
     state,
     taskDraft: queuedTask,
     attempt: 1,
+    allowSessionReuse: false,
     signal
   });
+  return launched.state;
+}
+
+export function buildPollingHint(workspaceRoot, task, state) {
+  if (!task) return null;
+  if (task.status === 'AWAITING_APPROVAL') {
+    return {
+      action: 'handle_now',
+      nextCheckAfterSeconds: 0,
+      reason: 'awaiting_approval',
+      recommendedTool: 'team_approve',
+      recommendedArgs: {
+        workspaceRoot,
+        taskId: task.taskId,
+        requestId: task.pendingApproval?.requestId || null
+      }
+    };
+  }
+  if (!['PENDING', 'RUNNING'].includes(task.status)) {
+    return null;
+  }
+  if (task.agentWait) {
+    return {
+      action: 'handle_now',
+      nextCheckAfterSeconds: 0,
+      reason: 'agent_waiting_on_human',
+      recommendedTool: 'team_inspect',
+      recommendedArgs: {
+        workspaceRoot,
+        taskId: task.taskId,
+        includeTerminalTail: true
+      }
+    };
+  }
+
+  const startedAtStr =
+    task.startedAt ||
+    (Array.isArray(task.attempts) && task.attempts.length > 0
+      ? task.attempts[task.attempts.length - 1]?.startedAt
+      : null) ||
+    task.createdAt;
+  const startedMs = startedAtStr ? Date.parse(startedAtStr) : Date.now();
+  const elapsedSec = Number.isFinite(startedMs)
+    ? Math.max(0, Math.floor((Date.now() - startedMs) / 1000))
+    : 0;
+
+  let nextCheckAfterSeconds;
+  if (hasQueuedTasks(state)) {
+    nextCheckAfterSeconds = elapsedSec < 45 ? 45 : 60;
+  } else if (task.hard || ['architecture', 'review'].includes(task.type)) {
+    nextCheckAfterSeconds = elapsedSec < 60 ? 60 : elapsedSec < 180 ? 120 : 180;
+  } else {
+    nextCheckAfterSeconds = elapsedSec < 45 ? 45 : elapsedSec < 135 ? 90 : 150;
+  }
+
+  return {
+    action: 'schedule_check',
+    nextCheckAfterSeconds,
+    elapsedSeconds: elapsedSec,
+    recommendedTool: 'team_board',
+    recommendedArgs: {
+      workspaceRoot,
+      taskId: task.taskId,
+      waitSeconds: 0
+    }
+  };
 }
 
 async function waitForTasksProgress(
   workspaceRoot,
   { targetTaskIds, waitSeconds, includeOrphanBranches = false, signal }
 ) {
-  const sliceCapMs =
-    process.env.ORCA_TEAM_POLL_SLICE_MS !== undefined
-      ? Number(process.env.ORCA_TEAM_POLL_SLICE_MS)
-      : 4_000;
-
-  const deadline = Date.now() + waitSeconds * 1000;
   let reconciled = await reconcileWorkspace(workspaceRoot, {
     waitMs: 0,
     includeOrphanBranches,
@@ -400,16 +520,27 @@ async function waitForTasksProgress(
       );
     });
 
+  if (waitSeconds <= 0 || isSettledOrActionable(reconciled.state)) {
+    return reconciled;
+  }
+
+  const deadline = Date.now() + waitSeconds * 1000;
+  const statusSignature = (st) =>
+    targetTaskIds.map((id) => `${id}:${st.tasks?.[id]?.status || 'missing'}`).join('|');
+
   while (Date.now() < deadline && !isSettledOrActionable(reconciled.state)) {
     if (signal?.aborted) break;
     const remainingMs = deadline - Date.now();
-    if (remainingMs <= 0) break;
-    const waitChunk = Math.min(remainingMs, Math.max(150, sliceCapMs));
+    if (remainingMs < 200) break;
+
+    const beforeSig = statusSignature(reconciled.state);
     reconciled = await reconcileWorkspace(workspaceRoot, {
-      waitMs: waitChunk,
+      waitMs: remainingMs,
       includeOrphanBranches,
       signal
     });
+
+    let promoted = false;
     if (!reconciled.lease && hasQueuedTasks(reconciled.state)) {
       await promoteNextQueuedTaskIfIdle(workspaceRoot, signal);
       reconciled = await reconcileWorkspace(workspaceRoot, {
@@ -417,6 +548,13 @@ async function waitForTasksProgress(
         includeOrphanBranches,
         signal
       });
+      promoted = true;
+    }
+
+    // N1 fix: never tight-spin when a single bounded wait finishes with no state change.
+    const afterSig = statusSignature(reconciled.state);
+    if (!promoted && afterSig === beforeSig) {
+      break;
     }
   }
 
@@ -448,6 +586,10 @@ export function formatTaskPublicView(task) {
     baseBranch: task.baseBranch || null,
     baseSha: task.baseSha || null,
     headSha: task.headSha || null,
+    sessionReusable: Boolean(task.sessionReusable),
+    sessionKey: task.sessionKey || null,
+    sessionMode: task.sessionMode || null,
+    agentWait: task.agentWait ?? null,
     pendingApproval: task.pendingApproval || null,
     risk: task.risk || [],
     referencePath: task.referencePath || null
@@ -639,6 +781,7 @@ export async function executeTeamTool(toolName, args = {}, signal) {
           if (!t) {
             throw new TeamExecutionError('TEAM_TASK_NOT_FOUND', `任务 "${args.taskId}" 不存在。`);
           }
+          const pollingHint = buildPollingHint(workspaceRoot, t, reconciled.state);
           return {
             isError: false,
             payload: {
@@ -646,7 +789,8 @@ export async function executeTeamTool(toolName, args = {}, signal) {
               workspaceRoot,
               lease: reconciled.lease,
               orphanBranches: reconciled.orphanBranches,
-              task: formatTaskPublicView(t)
+              task: formatTaskPublicView(t),
+              ...(pollingHint ? { pollingHint } : {})
             }
           };
         }
@@ -701,8 +845,24 @@ export async function executeTeamTool(toolName, args = {}, signal) {
           }
         }
 
+        if (args.continueTaskId && !reconciled.state.tasks?.[args.continueTaskId]) {
+          throw new TeamExecutionError(
+            'TEAM_CONTINUE_TASK_NOT_FOUND',
+            `拟原地复用会话的目标任务 "${args.continueTaskId}" 不存在。`
+          );
+        }
+
+        const explicitReuseSourceId = args.continueTaskId || args.reuseBranchOfTaskId || null;
+        const continueFromTask = explicitReuseSourceId
+          ? reconciled.state.tasks?.[explicitReuseSourceId] || null
+          : null;
+        const allowSessionReuse =
+          args.reuseSession !== undefined
+            ? Boolean(args.reuseSession)
+            : Boolean(explicitReuseSourceId);
+
         const taskId = makeTaskId(args.type);
-        await launchPreparedTask({
+        const launched = await launchPreparedTask({
           workspaceRoot,
           state: reconciled.state,
           taskDraft: {
@@ -714,9 +874,12 @@ export async function executeTeamTool(toolName, args = {}, signal) {
             files: args.files || [],
             targetTaskId: args.targetTaskId || null,
             reuseBranchOfTaskId: args.reuseBranchOfTaskId || null,
+            continueTaskId: args.continueTaskId || null,
             idempotencyKey: args.idempotencyKey || null
           },
           attempt: 1,
+          continueFromTask,
+          allowSessionReuse,
           signal
         });
 
@@ -726,14 +889,18 @@ export async function executeTeamTool(toolName, args = {}, signal) {
           signal
         });
 
+        const finalTask = reconciled.state.tasks[taskId];
+        const pollingHint = buildPollingHint(workspaceRoot, finalTask, reconciled.state);
         return {
           isError: false,
           payload: {
             ok: true,
             deduplicatedByIdempotencyKey: false,
             workspaceRoot,
+            sessionMode: launched.sessionMode,
             lease: reconciled.lease,
-            task: formatTaskPublicView(reconciled.state.tasks[taskId])
+            task: formatTaskPublicView(finalTask),
+            ...(pollingHint ? { pollingHint } : {})
           }
         };
       }
@@ -816,6 +983,10 @@ export async function executeTeamTool(toolName, args = {}, signal) {
           signal
         });
 
+        const activeBatchTask = batchTaskIds
+          .map((id) => reconciled.state.tasks[id])
+          .find((t) => t && ['PENDING', 'RUNNING', 'AWAITING_APPROVAL'].includes(t.status));
+        const pollingHint = buildPollingHint(workspaceRoot, activeBatchTask, reconciled.state);
         return {
           isError: false,
           payload: {
@@ -823,7 +994,8 @@ export async function executeTeamTool(toolName, args = {}, signal) {
             workspaceRoot,
             executionModel: 'main-worktree-exclusive-fifo',
             lease: reconciled.lease,
-            tasks: batchTaskIds.map((id) => formatTaskPublicView(reconciled.state.tasks[id]))
+            tasks: batchTaskIds.map((id) => formatTaskPublicView(reconciled.state.tasks[id])),
+            ...(pollingHint ? { pollingHint } : {})
           }
         };
       }
@@ -909,12 +1081,15 @@ export async function executeTeamTool(toolName, args = {}, signal) {
           signal
         });
 
+        const approvedTask = reconciled.state.tasks[task.taskId];
+        const pollingHint = buildPollingHint(workspaceRoot, approvedTask, reconciled.state);
         return {
           isError: false,
           payload: {
             ok: true,
             approval: approvalRecord,
-            task: formatTaskPublicView(reconciled.state.tasks[task.taskId])
+            task: formatTaskPublicView(approvedTask),
+            ...(pollingHint ? { pollingHint } : {})
           }
         };
       }
@@ -929,27 +1104,43 @@ export async function executeTeamTool(toolName, args = {}, signal) {
 
         if (task.status === 'RUNNING' && task.orcaDispatchId && reconciled.state.orca?.coordinatorHandle) {
           // If still actively running in Orca, deliver follow-up instruction via Orca mailbox
-          await execOrca(
+          const paths = ensureTeamDirs(workspaceRoot);
+          const bodyPath = join(paths.briefingsDir, `${task.taskId}-inflight-${Date.now()}.md`);
+          writeFileSync(bodyPath, `[STEER INSTRUCTION] ${args.instruction}\n`, 'utf8');
+
+          const sendRes = await execOrca(
             [
               'orchestration',
               'send',
+              '--environment=local',
               `--to=dispatch:${task.orcaDispatchId}`,
-              `--body=[STEER INSTRUCTION] ${args.instruction}`,
+              `--subject=[Team Steer] ${task.title}`,
+              `--body-file=${bodyPath}`,
               `--from=${reconciled.state.orca.coordinatorHandle}`
             ],
             { cwd: workspaceRoot, timeoutMs: 12_000, signal }
           );
+          // N2 fix: never silently swallow failed in-flight steer sends!
+          if (sendRes.exitCode !== 0 || sendRes.parsed?.ok === false) {
+            throw new TeamExecutionError(
+              'TEAM_STEER_SEND_FAILED',
+              `运行中 steer 指令投递失败：${sendRes.parsed?.error?.message || sendRes.stderr || sendRes.stdout || `exit ${sendRes.exitCode}`}`
+            );
+          }
           reconciled = await waitForTasksProgress(workspaceRoot, {
             targetTaskIds: [task.taskId],
             waitSeconds,
             signal
           });
+          const steeredInFlight = reconciled.state.tasks[task.taskId];
+          const pollingHint = buildPollingHint(workspaceRoot, steeredInFlight, reconciled.state);
           return {
             isError: false,
             payload: {
               ok: true,
               steerMode: 'in-flight-mail',
-              task: formatTaskPublicView(reconciled.state.tasks[task.taskId])
+              task: formatTaskPublicView(steeredInFlight),
+              ...(pollingHint ? { pollingHint } : {})
             }
           };
         }
@@ -969,7 +1160,7 @@ export async function executeTeamTool(toolName, args = {}, signal) {
           } catch {}
         }
 
-        await launchPreparedTask({
+        const launched = await launchPreparedTask({
           workspaceRoot,
           state: reconciled.state,
           taskDraft: task,
@@ -980,6 +1171,8 @@ export async function executeTeamTool(toolName, args = {}, signal) {
             diffStat: prevRef?.facts?.diffStat || '',
             previousExcerpt: prevRef?.agentReport?.excerpt || ''
           },
+          continueFromTask: task,
+          allowSessionReuse: true,
           signal
         });
 
@@ -989,13 +1182,21 @@ export async function executeTeamTool(toolName, args = {}, signal) {
           signal
         });
 
+        const steeredTask = reconciled.state.tasks[task.taskId];
+        const steerMode =
+          launched.sessionMode === 'fresh' || launched.sessionMode === 'cold-start-fallback'
+            ? 'same-branch-cold-start'
+            : 'in-place-followup';
+        const pollingHint = buildPollingHint(workspaceRoot, steeredTask, reconciled.state);
         return {
           isError: false,
           payload: {
             ok: true,
-            steerMode: 'same-branch-cold-start',
+            steerMode,
+            sessionMode: launched.sessionMode,
             attempt: nextAttempt,
-            task: formatTaskPublicView(reconciled.state.tasks[task.taskId])
+            task: formatTaskPublicView(steeredTask),
+            ...(pollingHint ? { pollingHint } : {})
           }
         };
       }
@@ -1090,6 +1291,7 @@ export async function executeTeamTool(toolName, args = {}, signal) {
           payload: {
             discardedBranch: Boolean(args.discardBranch),
             cleanupDetails,
+            sessionReusable: false,
             abortedAt: new Date().toISOString()
           }
         });
@@ -1126,11 +1328,16 @@ export async function executeTeamTool(toolName, args = {}, signal) {
           signal
         });
 
+        if (task.orcaDispatchId) {
+          await releaseTeamWorker(task.orcaDispatchId, { cwd: workspaceRoot, signal });
+        }
+
         const updated = appendTeamEvent(workspaceRoot, {
           type: action === 'discard' ? 'task_discarded' : 'task_merged',
           taskId: task.taskId,
           payload: {
             mergeOutcome,
+            sessionReusable: false,
             completedAt: new Date().toISOString()
           }
         });

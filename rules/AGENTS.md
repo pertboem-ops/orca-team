@@ -21,4 +21,8 @@
 
 ## 4. 铁律四：分支谱系写审异源对冲与防漂移合入
 - 对核心编码/重构任务处于 `REPORTED` 后，应调用 `team_delegate({ type: "review", targetTaskId, title, task })` 发起异源代码审查（网关自动跳过该共享分支谱系上全部写任务、全部 `attempt` 的模型家族并集，并在 `t0/t1` 双端校验本地配置未漂移，确保跨家族独立互审）。
-- 审查发现小问题时，调用 `team_steer({ taskId, instruction })` 在同一 `team/<taskId>` 分支携带客观 Diff 冷启动返工；验收通过后调用 `team_merge({ taskId, action: "merge", strategy: "no-ff" })` 受控合入并自动清理临时分支。
+- 审查发现小问题时，调用 `team_steer({ taskId, instruction })` 在同一 `team/<taskId>` 分支执行返工（同 `(cli, model, effort)` 且未污染时优先原地复用原 Orca 窗口 `in-place-followup`，否则自动冷启动 `attempt + 1`）；同一支线续写可显式传 `continueTaskId`（`review` 永远强制新开干净窗口）；验收通过后调用 `team_merge({ taskId, action: "merge", strategy: "no-ff" })` 受控合入并自动清理临时分支与会话。
+
+## 5. 铁律五：默认非阻塞派发与间隔定时巡检
+- `team_delegate` / `team_delegate_batch` / `team_steer` / `team_approve` 默认 `waitSeconds: 0` 立即返回 `RUNNING` 与无状态 `pollingHint`。
+- **禁止紧盯轮询**：当 `pollingHint.action === "schedule_check"` 时，调用 `schedule({ DurationSeconds: pollingHint.nextCheckAfterSeconds })` 后结束当前回合，唤醒后再执行一次瞬时 `team_board({ taskId, waitSeconds: 0 })`；仅当 `pollingHint.action === "handle_now"`（`AWAITING_APPROVAL` 或 `observation.agentWait !== null`）时立即处理。

@@ -1,3 +1,5 @@
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { matchesHighRiskFile } from './facts-snapshot.mjs';
 import {
   captureSensitiveFingerprints,
@@ -6,7 +8,7 @@ import {
   inspectGitWorkspace,
   quarantineAndNeutralizeExecutableTamper
 } from './git-safe.mjs';
-import { loadBaselineSnapshot } from './isolation.mjs';
+import { ensureTeamDirs, loadBaselineSnapshot } from './isolation.mjs';
 import { execOrca } from './orca-exec.mjs';
 
 export class TeamApprovalError extends Error {
@@ -112,20 +114,31 @@ export async function relayApprovalDecision({
       ? `[APPROVED by Team Lead]${reason ? ` ${reason}` : ' Proceed within task boundaries.'}`
       : `[DENIED by Team Lead]${reason ? ` ${reason}` : ' Do not perform this action.'}`;
 
+  const paths = ensureTeamDirs(workspaceRoot);
+  const safeReqId = String(pendingApproval.requestId || 'approval').replace(/[^a-zA-Z0-9._-]+/g, '-');
+  const bodyPath = join(paths.briefingsDir, `approval-${safeReqId}-${Date.now()}.md`);
+  writeFileSync(bodyPath, `${formattedBody}\n`, 'utf8');
+
   if (pendingApproval.kind === 'gate' && pendingApproval.gateId) {
     const gateRes = await execOrca(
       [
         'orchestration',
         'gate-resolve',
-        `--gate=${pendingApproval.gateId}`,
-        `--decision=${decision === 'allow' ? 'approve' : 'reject'}`,
-        ...(reason ? [`--note=${reason}`] : []),
+        '--environment=local',
+        `--id=${pendingApproval.gateId}`,
+        `--resolution=${formattedBody}`,
         `--from=${orcaContext.coordinatorHandle}`
       ],
       { cwd: workspaceRoot, timeoutMs: 15_000, signal }
     );
+    if (gateRes.exitCode !== 0 || gateRes.parsed?.ok === false) {
+      throw new TeamApprovalError(
+        'TEAM_APPROVAL_RELAY_FAILED',
+        `gate-resolve 失败：${gateRes.parsed?.error?.message || gateRes.stderr || gateRes.stdout || `exit ${gateRes.exitCode}`}`
+      );
+    }
     return {
-      ok: gateRes.exitCode === 0,
+      ok: true,
       channel: 'gate-resolve',
       raw: gateRes.parsed
     };
@@ -136,14 +149,21 @@ export async function relayApprovalDecision({
       [
         'orchestration',
         'reply',
-        `--message=${pendingApproval.messageId}`,
-        `--body=${formattedBody}`,
+        '--environment=local',
+        `--id=${pendingApproval.messageId}`,
+        `--body-file=${bodyPath}`,
         `--from=${orcaContext.coordinatorHandle}`
       ],
       { cwd: workspaceRoot, timeoutMs: 15_000, signal }
     );
+    if (replyRes.exitCode !== 0 || replyRes.parsed?.ok === false) {
+      throw new TeamApprovalError(
+        'TEAM_APPROVAL_RELAY_FAILED',
+        `orchestration reply 失败：${replyRes.parsed?.error?.message || replyRes.stderr || replyRes.stdout || `exit ${replyRes.exitCode}`}`
+      );
+    }
     return {
-      ok: replyRes.exitCode === 0,
+      ok: true,
       channel: 'mail-reply',
       raw: replyRes.parsed
     };
@@ -154,14 +174,22 @@ export async function relayApprovalDecision({
       [
         'orchestration',
         'send',
+        '--environment=local',
         `--to=dispatch:${pendingApproval.dispatchId}`,
-        `--body=${formattedBody}`,
+        `--subject=${decision === 'allow' ? '[Team Approval] Allow' : '[Team Approval] Deny'}`,
+        `--body-file=${bodyPath}`,
         `--from=${orcaContext.coordinatorHandle}`
       ],
       { cwd: workspaceRoot, timeoutMs: 15_000, signal }
     );
+    if (sendRes.exitCode !== 0 || sendRes.parsed?.ok === false) {
+      throw new TeamApprovalError(
+        'TEAM_APPROVAL_RELAY_FAILED',
+        `orchestration send 失败：${sendRes.parsed?.error?.message || sendRes.stderr || sendRes.stdout || `exit ${sendRes.exitCode}`}`
+      );
+    }
     return {
-      ok: sendRes.exitCode === 0,
+      ok: true,
       channel: 'mail-send',
       raw: sendRes.parsed
     };

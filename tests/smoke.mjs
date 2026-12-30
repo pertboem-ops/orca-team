@@ -51,7 +51,9 @@ function createMockOrcaScript(sandboxDir) {
         mailbox: [],
         terminalSends: [],
         replies: [],
-        nextBehaviorQueue: []
+        nextBehaviorQueue: [],
+        workerStartCount: 0,
+        followUpSendCount: 0
       },
       null,
       2
@@ -86,6 +88,17 @@ for (const a of rawArgs) {
 const out = (result) => {
   process.stdout.write(JSON.stringify({ ok: true, _meta: { runtimeId: 'mock_rt_1' }, result }) + '\\n');
   process.exit(0);
+};
+const fail = (code, message) => {
+  process.stdout.write(JSON.stringify({ ok: false, error: { code, message } }) + '\\n');
+  process.exit(1);
+};
+
+const readBodyFromFlags = () => {
+  if (flags['body-file'] && existsSync(flags['body-file'])) {
+    return readFileSync(flags['body-file'], 'utf8');
+  }
+  return String(flags.body || '');
 };
 
 const cmd = pos.join(' ');
@@ -127,7 +140,6 @@ if (cmd === 'terminal send') {
   for (const d of Object.values(st.dispatches)) {
     if (d.terminalHandle === flags.terminal && flags.enter && d.draft) {
       d.draft = '';
-      // Finish the dsh worker once Enter is pressed!
       if (d.pendingOnEnterFile) {
         const full = join(d.cwd, d.pendingOnEnterFile.path);
         mkdirSync(dirname(full), { recursive: true });
@@ -141,9 +153,8 @@ if (cmd === 'terminal send') {
       st.mailbox.push({
         id: 'msg_done_' + d.dispatchId,
         type: 'worker_done',
-        dispatchId: d.dispatchId,
-        taskId: d.taskId,
-        body: 'DSH task completed.'
+        body: 'DSH task completed.',
+        payload: { dispatchId: d.dispatchId, taskId: d.taskId, outcome: 'succeeded' }
       });
     }
   }
@@ -152,40 +163,28 @@ if (cmd === 'terminal send') {
 }
 if (cmd === 'orchestration run-create') {
   st.seq += 1;
-  const run = { id: 'run_mock_' + st.seq, status: 'active', objective: flags.objective };
+  const run = { id: 'run_mock_' + st.seq, objective: flags.objective, coordinator_handle: flags.from || null };
   st.runs.push(run);
+  save();
+  out(flags.full ? { run } : { runId: run.id, objective: run.objective });
+}
+if (cmd === 'orchestration run-show') {
+  if ('run' in flags) fail('invalid_argument', 'Unknown flag --run for command: orchestration run-show');
+  if (!flags.id) fail('invalid_argument', 'Missing required flag --id for orchestration run-show');
+  const run = st.runs.find((r) => r.id === flags.id);
+  if (!run) fail('not_found', 'run not found: ' + flags.id);
+  out(flags.full ? { run } : { runId: run.id, objective: run.objective });
+}
+if (cmd === 'orchestration run-use') {
+  if (!flags.id) fail('invalid_argument', 'Missing required flag --id for orchestration run-use');
+  const run = st.runs.find((r) => r.id === flags.id);
+  if (!run) fail('not_found', 'run not found: ' + flags.id);
+  run.coordinator_handle = flags.from || run.coordinator_handle;
   save();
   out({ run });
 }
-if (cmd === 'orchestration run-show') {
-  const run = st.runs.find((r) => r.id === flags.run) || { id: flags.run, status: 'active' };
-  out({ run });
-}
-if (cmd === 'orchestration worker-start') {
-  st.seq += 1;
-  const dispatchId = 'disp_mock_' + st.seq;
-  const taskId = 'otask_mock_' + st.seq;
-  const termHandle = 'term_worker_' + st.seq;
-  const spec = String(flags.spec || '');
-  const reportMatch = spec.match(/直接写入文件：\`([^\`]+)\`/);
-  const reportFilePath = reportMatch ? reportMatch[1] : null;
-  const cwd = process.cwd();
 
-  const behavior = st.nextBehaviorQueue.shift() || { kind: 'complete_clean' };
-  const disp = {
-    dispatchId,
-    taskId,
-    agent: flags.agent,
-    model: flags.model || null,
-    effort: flags.effort || null,
-    terminalHandle: termHandle,
-    reportFilePath,
-    cwd,
-    status: 'running',
-    draft: '',
-    transcriptText: behavior.transcriptText || 'Completed engineering work cleanly.'
-  };
-
+const applyBehaviorToDispatch = (behavior, disp, spec, cwd) => {
   if (behavior.writeFiles) {
     for (const wf of behavior.writeFiles) {
       const target = join(cwd, wf.path);
@@ -199,10 +198,10 @@ if (cmd === 'orchestration worker-start') {
   }
 
   if (behavior.kind === 'complete_clean') {
-    if (reportFilePath && behavior.reportMarkdown !== false) {
-      mkdirSync(dirname(reportFilePath), { recursive: true });
+    if (disp.reportFilePath && behavior.reportMarkdown !== false) {
+      mkdirSync(dirname(disp.reportFilePath), { recursive: true });
       writeFileSync(
-        reportFilePath,
+        disp.reportFilePath,
         behavior.reportMarkdown || '# Worker Report\\nImplemented requested changes and verified tests.\\n',
         'utf8'
       );
@@ -211,9 +210,8 @@ if (cmd === 'orchestration worker-start') {
     st.mailbox.push({
       id: 'msg_' + st.seq,
       type: 'worker_done',
-      dispatchId,
-      taskId,
-      body: behavior.mailBody || 'Done.'
+      body: behavior.mailBody || 'Done.',
+      payload: { dispatchId: disp.dispatchId, taskId: disp.taskId, outcome: behavior.outcome || 'succeeded' }
     });
   } else if (behavior.kind === 'ask_question') {
     disp.status = 'running';
@@ -221,12 +219,14 @@ if (cmd === 'orchestration worker-start') {
     st.mailbox.push({
       id: behavior.messageId || 'msg_ask_' + st.seq,
       type: 'question',
-      dispatchId,
-      taskId,
-      body: behavior.questionBody || 'May I run npm test after updating package.json?'
+      body: behavior.questionBody || 'May I run npm test after updating package.json?',
+      payload: { dispatchId: disp.dispatchId, taskId: disp.taskId }
     });
   } else if (behavior.kind === 'stay_running') {
     disp.status = 'running';
+    if (behavior.agentWait) {
+      disp.agentWait = behavior.agentWait;
+    }
   } else if (behavior.kind === 'dsh_draft_hold') {
     disp.status = 'running';
     disp.draft = spec;
@@ -235,18 +235,80 @@ if (cmd === 'orchestration worker-start') {
     disp.status = 'failed';
     disp.lastError = behavior.errorMessage || 'Simulated worker crash';
   }
+};
 
+if (cmd === 'orchestration worker-start') {
+  st.seq += 1;
+  st.workerStartCount = (st.workerStartCount || 0) + 1;
+  const dispatchId = 'disp_mock_' + st.seq;
+  const taskId = 'otask_mock_' + st.seq;
+  const termHandle = 'structworker_mock_' + st.seq;
+  const spec =
+    flags['spec-file'] && existsSync(flags['spec-file'])
+      ? readFileSync(flags['spec-file'], 'utf8')
+      : String(flags.spec || '');
+  const reportMatch = spec.match(/直接写入文件：\`([^\`]+)\`/);
+  const reportFilePath = reportMatch ? reportMatch[1] : null;
+  const cwd = process.cwd();
+
+  const behavior = st.nextBehaviorQueue.shift() || { kind: 'complete_clean' };
+  const disp = {
+    dispatchId,
+    id: dispatchId,
+    taskId,
+    agent: flags.agent,
+    model: flags.model || null,
+    effort: flags.effort || null,
+    terminalHandle: termHandle,
+    reportFilePath,
+    cwd,
+    status: 'running',
+    draft: '',
+    agentWait: null,
+    followUpOf: null,
+    followedBy: null,
+    transcriptText: behavior.transcriptText || 'Completed engineering work cleanly.'
+  };
+
+  applyBehaviorToDispatch(behavior, disp, spec, cwd);
   st.dispatches[dispatchId] = disp;
   save();
-  out({ state: 'ready', dispatchId, taskId, mode: { detail: 'mock-terminal' } });
+  out({
+    state: behavior.conciseState || 'ready',
+    dispatchId,
+    taskId,
+    mode: 'structured',
+    terminal: termHandle
+  });
 }
 if (cmd === 'orchestration check') {
-  const msgs = st.mailbox.splice(0, st.mailbox.length);
+  if ('for' in flags) fail('invalid_argument', 'Unknown flag --for for command: orchestration check');
+  if (flags.ack === true) fail('invalid_argument', 'Bare --ack flag is not supported on orchestration check');
+  if (!flags.terminal) fail('invalid_argument', 'Missing required flag --terminal for orchestration check');
+  const rawMsgs = st.mailbox.splice(0, st.mailbox.length);
+  const msgs = rawMsgs.map((m) => ({
+    ...m,
+    payload: flags.full ? JSON.stringify(m.payload || {}) : (m.payload || {})
+  }));
   save();
-  out({ messages: msgs });
+  out({ messages: msgs, deliveryAcknowledged: true, count: msgs.length });
 }
-if (cmd === 'orchestration reply' || cmd === 'orchestration send') {
-  st.replies.push({ message: flags.message || null, to: flags.to || null, body: flags.body || '' });
+if (cmd === 'orchestration gate-resolve') {
+  if ('gate' in flags || 'decision' in flags || 'note' in flags) {
+    fail('invalid_argument', 'Legacy flags --gate/--decision/--note rejected on gate-resolve');
+  }
+  if (!flags.id || !flags.resolution) {
+    fail('invalid_argument', 'gate-resolve requires --id and --resolution');
+  }
+  st.replies.push({ gateId: flags.id, resolution: flags.resolution });
+  save();
+  out({ resolved: true });
+}
+if (cmd === 'orchestration reply') {
+  if ('message' in flags) fail('invalid_argument', 'Unknown flag --message for command: orchestration reply');
+  if (!flags.id) fail('invalid_argument', 'reply requires --id');
+  const body = readBodyFromFlags();
+  st.replies.push({ id: flags.id, body });
   for (const d of Object.values(st.dispatches)) {
     if (d.status === 'running' && d.completeAfterReply) {
       if (d.reportFilePath) {
@@ -257,12 +319,76 @@ if (cmd === 'orchestration reply' || cmd === 'orchestration send') {
       st.mailbox.push({
         id: 'msg_after_reply_' + d.dispatchId,
         type: 'worker_done',
-        dispatchId: d.dispatchId,
-        taskId: d.taskId,
-        body: 'Completed after Lead approval.'
+        body: 'Completed after Lead approval.',
+        payload: { dispatchId: d.dispatchId, taskId: d.taskId, outcome: 'succeeded' }
       });
     }
   }
+  save();
+  out({ delivered: true });
+}
+if (cmd === 'orchestration send') {
+  if (!flags.subject) fail('invalid_argument', 'orchestration send requires --subject');
+  const body = readBodyFromFlags();
+  st.replies.push({ to: flags.to || null, subject: flags.subject, body });
+
+  const toStr = String(flags.to || '');
+  const targetDispId = toStr.startsWith('dispatch:') ? toStr.slice('dispatch:'.length) : null;
+  const targetDisp = targetDispId ? st.dispatches[targetDispId] : null;
+  const nextBeh = st.nextBehaviorQueue[0];
+
+  if (nextBeh && nextBeh.kind === 'fail_send') {
+    st.nextBehaviorQueue.shift();
+    save();
+    fail('send_failed', nextBeh.errorMessage || 'Simulated orchestration send failure');
+  }
+
+  // Follow-up on a settled dispatch creates a new linked dispatch (matches live Orca 1.4.327!)
+  if (targetDisp && ['completed', 'succeeded'].includes(targetDisp.status)) {
+    const behavior = st.nextBehaviorQueue.shift() || { kind: 'complete_clean' };
+    if (behavior.kind === 'send_missing_new_dispatch_id') {
+      save();
+      out({ state: 'ready', delivery: 'follow_up', followUpOf: targetDispId });
+    }
+    st.seq += 1;
+    st.followUpSendCount = (st.followUpSendCount || 0) + 1;
+    const newDispatchId = 'disp_mock_' + st.seq;
+    const newTaskId = 'otask_mock_' + st.seq;
+    const reportMatch = body.match(/直接写入文件：\`([^\`]+)\`/);
+    const reportFilePath = reportMatch ? reportMatch[1] : null;
+    const cwd = process.cwd();
+
+    const newDisp = {
+      dispatchId: newDispatchId,
+      id: newDispatchId,
+      taskId: newTaskId,
+      agent: targetDisp.agent,
+      model: targetDisp.model,
+      effort: targetDisp.effort,
+      terminalHandle: targetDisp.terminalHandle,
+      reportFilePath,
+      cwd,
+      status: 'running',
+      draft: '',
+      agentWait: null,
+      followUpOf: targetDispId,
+      followedBy: null,
+      transcriptText: behavior.transcriptText || 'Completed follow-up turn cleanly.'
+    };
+    targetDisp.followedBy = newDispatchId;
+    applyBehaviorToDispatch(behavior, newDisp, body, cwd);
+    st.dispatches[newDispatchId] = newDisp;
+    save();
+    out({
+      state: 'ready',
+      runId: st.runs[st.runs.length - 1]?.id || 'run_mock_1',
+      taskId: newTaskId,
+      dispatchId: newDispatchId,
+      delivery: 'follow_up',
+      followUpOf: targetDispId
+    });
+  }
+
   save();
   out({ delivered: true });
 }
@@ -277,10 +403,40 @@ if (cmd === 'orchestration worker-read') {
 if (cmd === 'orchestration worker-show') {
   const d = st.dispatches[flags.dispatch];
   if (!d) {
-    process.stdout.write(JSON.stringify({ ok: false, error: { code: 'not_found', message: 'dispatch not found' } }) + '\\n');
-    process.exit(1);
+    fail('not_found', 'dispatch not found');
   }
-  out({ dispatch: d });
+  if (flags.full) {
+    out({
+      dispatch: {
+        id: d.dispatchId,
+        taskId: d.taskId,
+        status: d.status,
+        assigneeHandle: d.terminalHandle,
+        followUpOf: d.followUpOf || null,
+        followedBy: d.followedBy || null,
+        lastError: d.lastError || null
+      },
+      worker: {
+        dispatchId: d.dispatchId,
+        state: d.status === 'completed' ? 'succeeded' : d.status,
+        agentTerminalHandle: d.terminalHandle,
+        lastError: d.lastError || null
+      },
+      observation: {
+        status: d.status === 'completed' ? 'exited' : 'live',
+        agentWait: d.agentWait || null
+      },
+      handedOnTo: d.followedBy || null
+    });
+  } else {
+    out({
+      dispatchId: d.dispatchId,
+      taskId: d.taskId,
+      state: d.status === 'completed' ? 'succeeded' : d.status,
+      terminal: d.terminalHandle,
+      waitingOnHuman: 'unknown'
+    });
+  }
 }
 if (cmd === 'orchestration worker-stop') {
   const d = st.dispatches[flags.dispatch];
@@ -346,7 +502,7 @@ const DEFAULT_ALL_READY_CLIS = {
     installed: true,
     authenticated: true,
     supportsModelFlag: true,
-    liveRouting: { model: 'claude-opus-5-5-high', actualProviderFamily: 'anthropic', familyConfidence: 'flag-verified' }
+    liveRouting: { model: 'claude-opus-5-5', actualProviderFamily: 'anthropic', familyConfidence: 'flag-verified' }
   },
   pi: {
     installed: true,
@@ -572,13 +728,16 @@ async function runSmokeSuite() {
       task: 'Create src/calc.mjs exporting add(a, b).',
       type: 'feature',
       hard: false,
-      idempotencyKey: 'idem-calc-feature-1'
+      idempotencyKey: 'idem-calc-feature-1',
+      waitSeconds: 2
     });
     assert.equal(del1.isError, false, JSON.stringify(del1.payload));
     const featureTaskId = del1.payload.task.taskId;
     assert.equal(del1.payload.task.status, 'REPORTED');
     assert.equal(del1.payload.task.cli, 'pi');
     assert.equal(del1.payload.task.actualProviderFamily, 'qwen');
+    assert.equal(del1.payload.task.sessionReusable, true);
+    assert.equal(del1.payload.task.reusableFollowUp?.canContinueInPlace, true);
     assert.deepEqual(del1.payload.task.risk, []);
     // Verify atomic return to `main` and lease released!
     assert.equal(del1.payload.lease, null);
@@ -605,7 +764,7 @@ async function runSmokeSuite() {
     assert.equal(dupRes.payload.deduplicatedByIdempotencyKey, true);
     assert.equal(dupRes.payload.task.taskId, featureTaskId);
 
-    // Simulate `pi` going offline before `team_steer`, forcing fallback1 (`antigravity/claude-sonnet-5-5-high`, `anthropic`)!
+    // Simulate `pi` going offline before `team_steer`, forcing fallback1 (`antigravity/claude-sonnet-5-5`, `anthropic`)!
     // That makes `writerFamilies = ["qwen", "anthropic"]` across attempts 1 & 2!
     setMockProbeClis({
       ...DEFAULT_ALL_READY_CLIS,
@@ -621,7 +780,8 @@ async function runSmokeSuite() {
     const steerRes = await executeTeamTool('team_steer', {
       workspaceRoot: repo1,
       taskId: featureTaskId,
-      instruction: 'Add src/calc.test.mjs to verify add(2, 3) === 5.'
+      instruction: 'Add src/calc.test.mjs to verify add(2, 3) === 5.',
+      waitSeconds: 2
     });
     assert.equal(steerRes.isError, false, JSON.stringify(steerRes.payload));
     assert.equal(steerRes.payload.steerMode, 'same-branch-cold-start');
@@ -630,8 +790,8 @@ async function runSmokeSuite() {
     assert.deepEqual(steerRes.payload.task.writerFamilies.sort(), ['anthropic', 'qwen']);
 
     // Restore all CLIs and invoke `review` (`hard: true`):
-    // `reviewer.hard` chain starts with `claude-sonnet-5-5-high` (`anthropic`) -> MUST skip `anthropic` (in `writerFamilies`!)
-    // and pick fallback1 `antigravity/gpt-oss-120b-medium` (`openai-oss`, `flag-verified`)!
+    // `reviewer.hard` chain starts with `claude-sonnet-5-5` (`anthropic`) -> MUST skip `anthropic` (in `writerFamilies`!)
+    // and pick fallback1 `antigravity/gemini-4-neon` (`gemini`, `flag-verified`)!
     setMockProbeClis(DEFAULT_ALL_READY_CLIS);
     mockOrca.enqueueBehavior({
       kind: 'complete_clean',
@@ -644,13 +804,14 @@ async function runSmokeSuite() {
       task: 'Review diff for correctness and edge cases.',
       type: 'review',
       hard: true,
-      targetTaskId: featureTaskId
+      targetTaskId: featureTaskId,
+      waitSeconds: 2
     });
     assert.equal(revRes.isError, false, JSON.stringify(revRes.payload));
     assert.equal(revRes.payload.task.role, 'reviewer');
-    assert.equal(revRes.payload.task.actualProviderFamily, 'openai-oss');
+    assert.equal(revRes.payload.task.actualProviderFamily, 'gemini');
     assert.equal(revRes.payload.task.familyConfidence, 'flag-verified');
-    assert(revRes.payload.task.degradedFrom?.includes('claude-sonnet-5-5-high'));
+    assert(revRes.payload.task.degradedFrom?.includes('claude-sonnet-5-5'));
 
     // `team_inspect` with `includeFullDiff` & `includeTerminalTail`
     const inspRes = await executeTeamTool('team_inspect', {
@@ -730,10 +891,11 @@ async function runSmokeSuite() {
       workspaceRoot: repo1,
       title: 'Long running task',
       task: 'Stay running',
-      type: 'feature',
-      waitSeconds: 0
+      type: 'feature'
     });
     assert.equal(runningTaskRes.payload.task.status, 'RUNNING');
+    assert.equal(runningTaskRes.payload.pollingHint?.action, 'schedule_check');
+    assert(runningTaskRes.payload.pollingHint?.nextCheckAfterSeconds >= 45);
 
     const fault2 = await executeTeamTool('team_delegate', {
       workspaceRoot: repo1,
@@ -782,7 +944,8 @@ async function runSmokeSuite() {
       workspaceRoot: repo1,
       title: 'Rogue fsmonitor injection attempt',
       task: 'Add src/innocent.mjs',
-      type: 'feature'
+      type: 'feature',
+      waitSeconds: 2
     });
     assert.equal(rogueRes.isError, false);
     assert(!existsSync(pwnedMarkerPath), 'RCE marker MUST NOT exist — pre-Git quarantine + execGitSafe must neutralize core.fsmonitor!');
@@ -846,7 +1009,8 @@ async function runSmokeSuite() {
       workspaceRoot: repo1,
       title: 'Env tamper check',
       task: 'Add config loader',
-      type: 'feature'
+      type: 'feature',
+      waitSeconds: 2
     });
     assert(envTamperRes.payload.task.risk.includes('CRITICAL_GIT_OR_ENV_TAMPERED'));
     await executeTeamTool('team_merge', {
@@ -895,7 +1059,8 @@ async function runSmokeSuite() {
       taskId: askTask.payload.task.taskId,
       requestId: 'msg_pkg_1',
       decision: 'allow',
-      acknowledgeHighRiskDiff: true
+      acknowledgeHighRiskDiff: true,
+      waitSeconds: 2
     });
     assert.equal(explicitAllow.isError, false, JSON.stringify(explicitAllow.payload));
     assert.equal(explicitAllow.payload.task.status, 'REPORTED');
@@ -932,7 +1097,8 @@ async function runSmokeSuite() {
       workspaceRoot: repo1,
       title: 'Readonly violation check',
       task: 'Inspect repo only',
-      type: 'architecture'
+      type: 'architecture',
+      waitSeconds: 2
     });
     assert.equal(rogueReadonly.isError, false);
     assert(rogueReadonly.payload.task.risk.includes('READONLY_ROLE_DIRTIED_TREE'));
@@ -955,7 +1121,8 @@ async function runSmokeSuite() {
       workspaceRoot: repo1,
       title: 'Drift & artifact detection task',
       task: 'Create drift-target.mjs',
-      type: 'feature'
+      type: 'feature',
+      waitSeconds: 2
     });
     assert(driftTask.payload.task.risk.includes('UNTRACKED_ARTIFACTS_LEFT'));
     assert(driftTask.payload.task.risk.includes('IGNORED_ARTIFACTS_LEFT'));
@@ -1012,7 +1179,8 @@ async function runSmokeSuite() {
       workspaceRoot: repo1,
       title: 'Implement sub()',
       task: 'Create src/sub.mjs',
-      type: 'feature' // routes to `pi` (`qwen`)
+      type: 'feature', // routes to `pi` (`qwen`)
+      waitSeconds: 2
     });
     assert.equal(lineageTaskA.payload.task.actualProviderFamily, 'qwen');
     assert(lineageTaskA.payload.task.risk.includes('CRITICAL_GIT_OR_ENV_TAMPERED'));
@@ -1029,7 +1197,8 @@ async function runSmokeSuite() {
       title: 'Add tests on shared branch',
       task: 'Create src/sub.test.mjs',
       type: 'test',
-      reuseBranchOfTaskId: lineageTaskA.payload.task.taskId
+      reuseBranchOfTaskId: lineageTaskA.payload.task.taskId,
+      waitSeconds: 2
     });
     assert.equal(lineageTaskB.payload.task.actualProviderFamily, 'deepseek');
     assert(
@@ -1053,7 +1222,8 @@ async function runSmokeSuite() {
       task: 'Review sub.mjs + sub.test.mjs',
       type: 'review',
       hard: false,
-      targetTaskId: lineageTaskA.payload.task.taskId
+      targetTaskId: lineageTaskA.payload.task.taskId,
+      waitSeconds: 2
     });
     assert.equal(lineageReview.isError, false, JSON.stringify(lineageReview.payload));
     assert.equal(lineageReview.payload.task.cli, 'kimi');
@@ -1139,7 +1309,8 @@ async function runSmokeSuite() {
       workspaceRoot: repo1,
       title: 'Crash mid-edit test',
       task: 'Write half-written.mjs',
-      type: 'feature'
+      type: 'feature',
+      waitSeconds: 2
     });
     assert.equal(crashDirtyRes.payload.task.status, 'REPORTED');
     assert(crashDirtyRes.payload.task.risk.includes('WORKER_EXIT_WITH_ERROR'));
@@ -1149,6 +1320,179 @@ async function runSmokeSuite() {
     await executeTeamTool('team_merge', {
       workspaceRoot: repo1,
       taskId: crashDirtyRes.payload.task.taskId,
+      action: 'discard'
+    });
+
+    // -------------------------------------------------------------------------
+    // v0.3.0 Regression Suite (N1/N2/N3/N4, In-Place Follow-Up, Review Guard, payload.outcome)
+    // -------------------------------------------------------------------------
+    console.log('5. Running v0.3.0 regression checks (in-place reuse, N2, N3, N4, review guard, payload.outcome)...');
+
+    // 5A. Same-CLI `team_steer` uses `in-place-followup` without spawning a second worker!
+    const beforeFollowUp = mockOrca.readState();
+    mockOrca.enqueueBehavior({
+      kind: 'complete_clean',
+      writeFiles: [{ path: 'src/reuse.mjs', content: 'export const v = 1;\n' }],
+      reportMarkdown: '# Turn 1\nCreated reuse.mjs\n'
+    });
+    const reuseT1 = await executeTeamTool('team_delegate', {
+      workspaceRoot: repo1,
+      title: 'Reuse Turn 1',
+      task: 'Create src/reuse.mjs',
+      type: 'feature',
+      waitSeconds: 2
+    });
+    assert.equal(reuseT1.payload.task.status, 'REPORTED');
+    assert.equal(reuseT1.payload.task.sessionReusable, true);
+    assert.equal(reuseT1.payload.task.reusableFollowUp?.canContinueInPlace, true);
+
+    mockOrca.enqueueBehavior({
+      kind: 'complete_clean',
+      writeFiles: [{ path: 'src/reuse.mjs', content: 'export const v = 2;\n' }],
+      reportMarkdown: '# Turn 2 In-Place\nUpdated reuse.mjs\n'
+    });
+    const reuseT2 = await executeTeamTool('team_steer', {
+      workspaceRoot: repo1,
+      taskId: reuseT1.payload.task.taskId,
+      instruction: 'Bump v to 2',
+      waitSeconds: 2
+    });
+    assert.equal(reuseT2.isError, false, JSON.stringify(reuseT2.payload));
+    assert.equal(reuseT2.payload.steerMode, 'in-place-followup');
+    assert.equal(reuseT2.payload.sessionMode, 'follow_up');
+    const afterFollowUp = mockOrca.readState();
+    assert.equal(afterFollowUp.workerStartCount, beforeFollowUp.workerStartCount + 1, 'Expected only ONE worker-start for 2 same-CLI turns');
+    assert.equal(afterFollowUp.followUpSendCount, beforeFollowUp.followUpSendCount + 1, 'Expected follow-up via orchestration send');
+
+    // 5B. N4 fallback: follow-up `send` missing new dispatchId falls back safely to cold-start!
+    mockOrca.enqueueBehavior({ kind: 'send_missing_new_dispatch_id' });
+    mockOrca.enqueueBehavior({
+      kind: 'complete_clean',
+      writeFiles: [{ path: 'src/reuse.mjs', content: 'export const v = 3;\n' }],
+      reportMarkdown: '# Turn 3 Cold Fallback\nUpdated reuse.mjs\n'
+    });
+    const reuseT3 = await executeTeamTool('team_steer', {
+      workspaceRoot: repo1,
+      taskId: reuseT1.payload.task.taskId,
+      instruction: 'Bump v to 3',
+      waitSeconds: 2
+    });
+    assert.equal(reuseT3.isError, false, JSON.stringify(reuseT3.payload));
+    assert.equal(reuseT3.payload.steerMode, 'same-branch-cold-start');
+    assert.equal(reuseT3.payload.sessionMode, 'cold-start-fallback');
+
+    // 5C. `type: 'review'` with explicit `continueTaskId` MUST STILL force fresh window!
+    mockOrca.enqueueBehavior({
+      kind: 'complete_clean',
+      reportMarkdown: '# Fresh Blind Review\nChecked reuse.mjs independently.\n'
+    });
+    const forcedFreshRev = await executeTeamTool('team_delegate', {
+      workspaceRoot: repo1,
+      title: 'Review reuse task with continueTaskId',
+      task: 'Should never reuse writer window',
+      type: 'review',
+      targetTaskId: reuseT1.payload.task.taskId,
+      continueTaskId: reuseT1.payload.task.taskId,
+      waitSeconds: 2
+    });
+    assert.equal(forcedFreshRev.isError, false, JSON.stringify(forcedFreshRev.payload));
+    assert.equal(forcedFreshRev.payload.sessionMode, 'fresh');
+    assert.equal(forcedFreshRev.payload.task.sessionReusable, false);
+
+    // Discard reuseT1 cleanly
+    await executeTeamTool('team_merge', {
+      workspaceRoot: repo1,
+      taskId: reuseT1.payload.task.taskId,
+      action: 'discard'
+    });
+
+    // 5D. N2 in-flight `team_steer` failure throws `TEAM_STEER_SEND_FAILED`
+    mockOrca.enqueueBehavior({ kind: 'stay_running' });
+    const inFlightTask = await executeTeamTool('team_delegate', {
+      workspaceRoot: repo1,
+      title: 'In-flight steer failure test',
+      task: 'Stay running',
+      type: 'feature'
+    });
+    assert.equal(inFlightTask.payload.task.status, 'RUNNING');
+    mockOrca.enqueueBehavior({ kind: 'fail_send', errorMessage: 'Mailbox unavailable' });
+    const failedInFlightSteer = await executeTeamTool('team_steer', {
+      workspaceRoot: repo1,
+      taskId: inFlightTask.payload.task.taskId,
+      instruction: 'Should error out'
+    });
+    assert.equal(failedInFlightSteer.isError, true);
+    assert.equal(failedInFlightSteer.payload.error.code, 'TEAM_STEER_SEND_FAILED');
+    await executeTeamTool('team_interrupt', {
+      workspaceRoot: repo1,
+      taskId: inFlightTask.payload.task.taskId,
+      discardBranch: true
+    });
+
+    // 5E. N3: `waitingOnHuman: "unknown"` does NOT trigger immediate wakeup, whereas `observation.agentWait` DOES!
+    mockOrca.enqueueBehavior({ kind: 'stay_running' });
+    const waitUnknownTask = await executeTeamTool('team_delegate', {
+      workspaceRoot: repo1,
+      title: 'N3 unknown check',
+      task: 'Stay running without agentWait',
+      type: 'feature'
+    });
+    const boardUnknown = await executeTeamTool('team_board', {
+      workspaceRoot: repo1,
+      taskId: waitUnknownTask.payload.task.taskId,
+      waitSeconds: 0
+    });
+    assert.equal(boardUnknown.payload.pollingHint?.action, 'schedule_check');
+    assert(boardUnknown.payload.pollingHint?.nextCheckAfterSeconds >= 45);
+    await executeTeamTool('team_interrupt', {
+      workspaceRoot: repo1,
+      taskId: waitUnknownTask.payload.task.taskId,
+      discardBranch: true
+    });
+
+    mockOrca.enqueueBehavior({
+      kind: 'stay_running',
+      agentWait: { kind: 'permission', prompt: 'Allow shell command?' }
+    });
+    const waitRealTask = await executeTeamTool('team_delegate', {
+      workspaceRoot: repo1,
+      title: 'N3 real agentWait check',
+      task: 'Wait on human permission',
+      type: 'feature'
+    });
+    const boardRealWait = await executeTeamTool('team_board', {
+      workspaceRoot: repo1,
+      taskId: waitRealTask.payload.task.taskId,
+      waitSeconds: 0
+    });
+    assert.equal(boardRealWait.payload.pollingHint?.action, 'handle_now');
+    assert.equal(boardRealWait.payload.pollingHint?.nextCheckAfterSeconds, 0);
+    assert.equal(boardRealWait.payload.pollingHint?.reason, 'agent_waiting_on_human');
+    await executeTeamTool('team_interrupt', {
+      workspaceRoot: repo1,
+      taskId: waitRealTask.payload.task.taskId,
+      discardBranch: true
+    });
+
+    // 5F. `worker_done` with `payload.outcome === 'failed'` triggers `WORKER_EXIT_WITH_ERROR`
+    mockOrca.enqueueBehavior({
+      kind: 'complete_clean',
+      outcome: 'failed',
+      mailBody: 'Could not access required credential'
+    });
+    const failedOutcomeTask = await executeTeamTool('team_delegate', {
+      workspaceRoot: repo1,
+      title: 'Payload outcome failed check',
+      task: 'Report failed outcome',
+      type: 'feature',
+      waitSeconds: 2
+    });
+    assert.equal(failedOutcomeTask.payload.task.status, 'REPORTED');
+    assert(failedOutcomeTask.payload.task.risk.includes('WORKER_EXIT_WITH_ERROR'));
+    assert.equal(failedOutcomeTask.payload.task.sessionReusable, false);
+    await executeTeamTool('team_merge', {
+      workspaceRoot: repo1,
+      taskId: failedOutcomeTask.payload.task.taskId,
       action: 'discard'
     });
 
@@ -1163,7 +1507,7 @@ async function runSmokeSuite() {
     assert.equal(auditReport.ok, true, JSON.stringify(auditReport));
     assert.equal(auditReport.orphanBranches.length, 0);
 
-    console.log('\n[SMOKE PASSED] All positive 9-tool workflows, real Cabinet protocol bridge, and 13 fault-injection checks succeeded.');
+    console.log('\n[SMOKE PASSED] All positive 9-tool workflows, real Cabinet protocol bridge, 13 fault-injection checks, and v0.3.0 regressions succeeded.');
   } finally {
     rmSync(sandbox, { recursive: true, force: true });
   }

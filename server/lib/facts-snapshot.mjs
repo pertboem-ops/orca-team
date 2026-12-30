@@ -223,6 +223,18 @@ export function buildAndSaveTaskReference({
           : 'unverified'
       : null;
 
+  const reusableFollowUp =
+    task.sessionReusable && task.type !== 'review'
+      ? {
+          canContinueInPlace: true,
+          taskId: task.taskId,
+          cli: task.cli,
+          model: task.model,
+          effort: task.effort || null,
+          hint: '同一任务返工请调用 team_steer({ taskId })；同一支线续写请传 continueTaskId，均原地复用当前窗口。'
+        }
+      : null;
+
   const referencePath = join(workspaceRoot, '.team', 'references', `${task.taskId}.json`);
   const reference = {
     schemaVersion: 2,
@@ -244,6 +256,9 @@ export function buildAndSaveTaskReference({
     crossFamilyVerifiedAgainst: task.crossFamilyVerifiedAgainst || [],
     degradedFrom: task.degradedFrom || null,
     orcaDispatchId: task.orcaDispatchId || null,
+    sessionReusable: Boolean(task.sessionReusable),
+    sessionKey: task.sessionKey || null,
+    ...(reusableFollowUp ? { reusableFollowUp } : {}),
     branch: task.branch || null,
     baseBranch: task.baseBranch || null,
     baseSha: task.baseSha || null,
@@ -292,6 +307,9 @@ export function buildAndSaveTaskReference({
     writerFamilies: task.writerFamilies || [],
     crossFamilyVerifiedAgainst: task.crossFamilyVerifiedAgainst || [],
     degradedFrom: task.degradedFrom || null,
+    sessionReusable: Boolean(task.sessionReusable),
+    sessionKey: task.sessionKey || null,
+    ...(reusableFollowUp ? { reusableFollowUp } : {}),
     branch: task.branch || null,
     baseBranch: task.baseBranch || null,
     baseSha: task.baseSha || null,

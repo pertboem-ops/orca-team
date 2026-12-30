@@ -53,6 +53,8 @@ export function buildCleanOrcaEnv() {
   delete env.ORCA_STRUCTURED_SESSION;
   delete env.ORCA_TERMINAL_HANDLE;
   delete env.ORCA_PANE_KEY;
+  delete env.ORCA_ENVIRONMENT;
+  delete env.ORCA_PAIRING_CODE;
   return env;
 }
 
@@ -369,15 +371,26 @@ export async function ensureTeamCoordinator(workspacePath, { existingOrca = null
   }
 
   let orcaRunId = existingOrca?.orcaRunId ?? null;
+  let coordinatorChanged = Boolean(
+    existingOrca?.coordinatorHandle && existingOrca.coordinatorHandle !== coordinatorHandle
+  );
   if (orcaRunId) {
-    const runShowRes = await execOrca(['orchestration', 'run-show', `--run=${orcaRunId}`], {
-      cwd: absWorkspace,
-      timeoutMs: 8_000,
-      signal
-    });
-    const runStatus = runShowRes.parsed?.result?.run?.status;
-    if (runShowRes.exitCode !== 0 || runStatus === 'cancelled' || runStatus === 'completed') {
+    const runShowRes = await execOrca(
+      ['orchestration', 'run-show', '--environment=local', `--id=${orcaRunId}`, '--full'],
+      { cwd: absWorkspace, timeoutMs: 8_000, signal }
+    );
+    const runObj = runShowRes.parsed?.result?.run || runShowRes.parsed?.result || {};
+    const runStatus = runObj.status;
+    if (runShowRes.exitCode !== 0 || runShowRes.parsed?.ok === false || runStatus === 'cancelled' || runStatus === 'completed') {
       orcaRunId = null;
+    } else if (coordinatorChanged) {
+      const useRes = await execOrca(
+        ['orchestration', 'run-use', '--environment=local', `--id=${orcaRunId}`, `--from=${coordinatorHandle}`, '--full'],
+        { cwd: absWorkspace, timeoutMs: 8_000, signal }
+      );
+      if (useRes.exitCode !== 0 || useRes.parsed?.ok === false) {
+        orcaRunId = null;
+      }
     }
   }
 
@@ -386,12 +399,14 @@ export async function ensureTeamCoordinator(workspacePath, { existingOrca = null
       [
         'orchestration',
         'run-create',
+        '--environment=local',
         `--objective=[Orca Team] Controlled engineering gateway for ${targetRepoPath}`,
-        `--from=${coordinatorHandle}`
+        `--from=${coordinatorHandle}`,
+        '--full'
       ],
       { cwd: absWorkspace, signal }
     );
-    orcaRunId = runRes.parsed?.result?.run?.id ?? null;
+    orcaRunId = runRes.parsed?.result?.run?.id ?? runRes.parsed?.result?.runId ?? null;
     if (!orcaRunId) {
       const detail = runRes.parsed?.error?.message || runRes.stderr || runRes.stdout || 'Unknown error';
       throw new Error(`Failed to create Orca Orchestration Run: ${detail}`);
@@ -424,7 +439,7 @@ export async function nudgeDshDraftIfNeeded({ dispatchId, cwd, signal }) {
   if (signal?.aborted) return { nudged: false };
 
   const readRes = await execOrca(
-    ['orchestration', 'worker-read', `--dispatch=${dispatchId}`, '--source=auto', '--limit=5'],
+    ['orchestration', 'worker-read', '--environment=local', `--dispatch=${dispatchId}`, '--source=auto', '--limit=5'],
     { cwd, timeoutMs: 8_000, signal }
   );
   const draft = readRes.parsed?.result?.terminal?.draft;
@@ -432,13 +447,16 @@ export async function nudgeDshDraftIfNeeded({ dispatchId, cwd, signal }) {
     return { nudged: false };
   }
 
-  const showRes = await execOrca(['orchestration', 'worker-show', `--dispatch=${dispatchId}`], {
-    cwd,
-    timeoutMs: 8_000,
-    signal
-  });
-  const dispatchObj = showRes.parsed?.result?.dispatch || {};
+  const showRes = await execOrca(
+    ['orchestration', 'worker-show', '--environment=local', `--dispatch=${dispatchId}`, '--full'],
+    { cwd, timeoutMs: 8_000, signal }
+  );
+  const showResult = showRes.parsed?.result || {};
+  const dispatchObj = showResult.dispatch || showResult;
   const terminalHandle =
+    showResult.worker?.agentTerminalHandle ||
+    dispatchObj.assigneeHandle ||
+    showResult.terminal ||
     dispatchObj.terminalHandle ||
     dispatchObj.handle ||
     readRes.parsed?.result?.terminal?.handle ||
@@ -460,6 +478,7 @@ export async function spawnTeamWorker({
   orcaContext,
   taskTitle,
   briefingText,
+  briefingFilePath = null,
   cli,
   model,
   effort,
@@ -468,8 +487,12 @@ export async function spawnTeamWorker({
   cwd,
   signal
 }) {
-  const argv = ['orchestration', 'worker-start'];
-  pushFlag(argv, 'spec', briefingText);
+  const argv = ['orchestration', 'worker-start', '--environment=local'];
+  if (briefingFilePath) {
+    pushFlag(argv, 'spec-file', briefingFilePath);
+  } else {
+    pushFlag(argv, 'spec', briefingText);
+  }
   pushFlag(argv, 'task-title', taskTitle);
   pushFlag(argv, 'worktree', orcaContext.worktreeSelector || 'current');
   pushFlag(argv, 'agent', cli);
@@ -491,9 +514,17 @@ export async function spawnTeamWorker({
   const val = res.parsed?.result;
   const dispatchId = val?.dispatchId ?? null;
   const orcaTaskId = val?.taskId ?? null;
-  const ready = res.exitCode === 0 && val?.state === 'ready' && Boolean(dispatchId);
+  // Bug #8 fix: concise `worker-start` exits 0 with a valid `dispatchId` even when the first turn
+  // has not yet been observed (`state !== 'ready'`). Only fail on hard error states so we never
+  // roll back a branch/lease while a live Orca worker is actually running.
+  const ok =
+    res.exitCode === 0 &&
+    res.parsed?.ok !== false &&
+    Boolean(dispatchId) &&
+    val?.state !== 'failed' &&
+    val?.state !== 'outcome_unknown';
 
-  if (!ready) {
+  if (!ok) {
     return {
       ok: false,
       dispatchId: null,
@@ -511,32 +542,123 @@ export async function spawnTeamWorker({
     });
   }
 
+  const modeDetail =
+    typeof val?.mode === 'string'
+      ? val.mode
+      : val?.mode?.detail || val?.mode?.mode || 'terminal-worker';
+
   return {
     ok: true,
     dispatchId,
     orcaTaskId,
-    modeDetail: val?.mode?.detail || 'terminal-worker',
+    modeDetail,
+    workerState: val?.state || 'ready',
     dshNudge
+  };
+}
+
+/**
+ * Send a follow-up task in place to an existing Orca worker dispatch (same window/session)
+ * via `orca orchestration send --to=dispatch:<id> --subject=... --body-file=... --full`.
+ *
+ * Hard N4 Invariant: MUST return a new distinct `dispatchId` (from receipt or `worker-show --full`
+ * `dispatch.followedBy` / `handedOnTo`), otherwise sets `fallbackRequired: true` so the caller
+ * falls back to cold-start `worker-start` and never polls a stale `succeeded` dispatch!
+ */
+export async function sendFollowUpTeamWorker({
+  orcaContext,
+  targetDispatchId,
+  subject,
+  briefingFilePath,
+  cwd,
+  signal
+}) {
+  if (!targetDispatchId) {
+    return { ok: false, fallbackRequired: true, error: 'missing_target_dispatch_id' };
+  }
+  const argv = [
+    'orchestration',
+    'send',
+    '--environment=local',
+    `--to=dispatch:${targetDispatchId}`,
+    `--subject=${subject}`,
+    `--body-file=${briefingFilePath}`,
+    `--from=${orcaContext.coordinatorHandle}`,
+    '--full'
+  ];
+
+  const res = await execOrca(argv, {
+    cwd: orcaContext.worktreePath || cwd,
+    timeoutMs: 90_000,
+    signal
+  });
+
+  if (res.exitCode !== 0 || res.parsed?.ok === false) {
+    return {
+      ok: false,
+      fallbackRequired: true,
+      error: res.parsed?.error?.message || res.stderr || res.stdout || `exit ${res.exitCode}`
+    };
+  }
+
+  const val = res.parsed?.result || {};
+  let newDispatchId = val.dispatchId || val.followUp?.dispatchId || val.dispatch?.id || null;
+  let newTaskId = val.taskId || val.followUp?.taskId || val.dispatch?.taskId || null;
+  const reuseOutcome = val.delivery || val.reuseOutcome || 'follow_up';
+
+  if (!newDispatchId || newDispatchId === targetDispatchId) {
+    const showRes = await execOrca(
+      ['orchestration', 'worker-show', '--environment=local', `--dispatch=${targetDispatchId}`, '--full'],
+      { cwd: orcaContext.worktreePath || cwd, timeoutMs: 10_000, signal }
+    );
+    const sVal = showRes.parsed?.result || {};
+    const linked = sVal.dispatch?.followedBy || sVal.handedOnTo || null;
+    if (linked && linked !== targetDispatchId) {
+      newDispatchId = linked;
+    }
+  }
+
+  if (!newDispatchId || newDispatchId === targetDispatchId) {
+    return {
+      ok: false,
+      fallbackRequired: true,
+      error: 'follow_up_receipt_missing_new_dispatch_id'
+    };
+  }
+
+  return {
+    ok: true,
+    fallbackRequired: false,
+    dispatchId: newDispatchId,
+    orcaTaskId: newTaskId,
+    reuseOutcome,
+    followUpOfDispatchId: val.followUpOf || targetDispatchId
   };
 }
 
 export async function releaseTeamWorker(dispatchId, { cwd, signal } = {}) {
   if (!dispatchId) return { ok: true, skipped: true };
-  const res = await execOrca(['orchestration', 'worker-release', `--dispatch=${dispatchId}`], {
-    cwd,
-    timeoutMs: 12_000,
-    signal
-  });
+  const res = await execOrca(
+    ['orchestration', 'worker-release', '--environment=local', `--dispatch=${dispatchId}`],
+    {
+      cwd,
+      timeoutMs: 12_000,
+      signal
+    }
+  );
   return { ok: res.exitCode === 0, raw: res.parsed };
 }
 
 export async function stopAndReleaseTeamWorker(dispatchId, { cwd, signal } = {}) {
   if (!dispatchId) return { ok: true, skipped: true };
-  await execOrca(['orchestration', 'worker-stop', `--dispatch=${dispatchId}`], {
-    cwd,
-    timeoutMs: 12_000,
-    signal
-  });
+  await execOrca(
+    ['orchestration', 'worker-stop', '--environment=local', `--dispatch=${dispatchId}`],
+    {
+      cwd,
+      timeoutMs: 12_000,
+      signal
+    }
+  );
   const rel = await releaseTeamWorker(dispatchId, { cwd, signal });
   return { ok: true, released: rel.ok };
 }

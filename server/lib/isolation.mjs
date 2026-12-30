@@ -30,6 +30,7 @@ export function getTeamPaths(workspaceRoot) {
     leasePath: join(teamDir, 'lease.json'),
     baselinesDir: join(teamDir, 'baselines'),
     reportsDir: join(teamDir, 'reports'),
+    briefingsDir: join(teamDir, 'briefings'),
     referencesDir: join(teamDir, 'references'),
     workflowInputsDir: join(teamDir, 'workflow-inputs')
   };
@@ -40,6 +41,7 @@ export function ensureTeamDirs(workspaceRoot) {
   mkdirSync(paths.teamDir, { recursive: true });
   mkdirSync(paths.baselinesDir, { recursive: true });
   mkdirSync(paths.reportsDir, { recursive: true });
+  mkdirSync(paths.briefingsDir, { recursive: true });
   mkdirSync(paths.referencesDir, { recursive: true });
   mkdirSync(paths.workflowInputsDir, { recursive: true });
   return paths;

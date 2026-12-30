@@ -11,7 +11,7 @@ import { resolve } from 'node:path';
 import { executeTeamTool } from './lib/executor.mjs';
 
 const SERVER_NAME = 'team-mcp';
-const SERVER_VERSION = '0.2.1';
+const SERVER_VERSION = '0.3.0';
 const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 
 const SERVER_INSTRUCTIONS = [
@@ -41,7 +41,7 @@ export const TOOLS = [
         },
         waitSeconds: {
           type: 'integer',
-          description: 'Bounded wait window in seconds when polling `taskId` (0 to 55, default: 0).'
+          description: 'Optional bounded wait window in seconds when polling `taskId` (0 to 55, default: 0).'
         },
         forceProbeRefresh: {
           type: 'boolean',
@@ -54,7 +54,7 @@ export const TOOLS = [
   {
     name: 'team_delegate',
     description:
-      'Deterministically route and dispatch an engineering task by `(type, hard)` under the Main-Worktree Exclusive Lease, capturing pre-Git SHA-256 sensitive file fingerprints, checking out `team/<taskId>` for write roles, and waiting up to `waitSeconds` (default 20s) for completion.',
+      'Deterministically route and dispatch an engineering task by `(type, hard)` under the Main-Worktree Exclusive Lease, capturing pre-Git SHA-256 sensitive file fingerprints, checking out `team/<taskId>` for write roles, and returning immediately by default (`waitSeconds: 0`) with a stateless `pollingHint`.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -92,13 +92,21 @@ export const TOOLS = [
           type: 'string',
           description: 'For `type: "test"` or follow-up write work: reuse an existing REPORTED task branch `team/<id>`.'
         },
+        continueTaskId: {
+          type: 'string',
+          description: 'Optional explicit REPORTED taskId whose Orca worker window/session may be reused in place when `(cli, model, effort)` matches and the task is untainted (never applies to `type: "review"`).'
+        },
+        reuseSession: {
+          type: 'boolean',
+          description: 'Whether to allow in-place Orca session reuse when `continueTaskId` or `reuseBranchOfTaskId` is explicitly supplied (default: true when specified, false otherwise).'
+        },
         idempotencyKey: {
           type: 'string',
           description: 'Optional caller idempotency key to prevent duplicate worker spawns on retry.'
         },
         waitSeconds: {
           type: 'integer',
-          description: 'Bounded short-wait window in seconds (0 to 55, default: 20).'
+          description: 'Optional bounded wait window in seconds (0 to 55, default: 0).'
         }
       },
       required: ['title', 'task', 'type'],
@@ -140,7 +148,7 @@ export const TOOLS = [
         },
         waitSeconds: {
           type: 'integer',
-          description: 'Bounded total wait window in seconds (0 to 55, default: 20).'
+          description: 'Optional bounded total wait window in seconds (0 to 55, default: 0).'
         }
       },
       required: ['tasks'],
@@ -185,7 +193,7 @@ export const TOOLS = [
         },
         waitSeconds: {
           type: 'integer',
-          description: 'Bounded wait window after relaying approval (0 to 55, default: 20).'
+          description: 'Optional bounded wait window after relaying approval (0 to 55, default: 0).'
         }
       },
       required: ['taskId', 'requestId', 'decision'],
@@ -195,7 +203,7 @@ export const TOOLS = [
   {
     name: 'team_steer',
     description:
-      'Send follow-up rework instructions to a `REPORTED` task (re-acquiring the Main-Worktree lease, checking out `team/<taskId>`, and cold-starting `attempt + 1` with objective `diffStat` context) or message an in-flight `RUNNING` worker.',
+      'Send follow-up rework instructions to a `REPORTED` task (re-acquiring the Main-Worktree lease, checking out `team/<taskId>`, and reusing the same Orca window/session in place when `(cli, model, effort)` matches, with automatic cold-start `attempt + 1` fallback otherwise) or message an in-flight `RUNNING` worker.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -213,7 +221,7 @@ export const TOOLS = [
         },
         waitSeconds: {
           type: 'integer',
-          description: 'Bounded wait window in seconds (0 to 55, default: 20).'
+          description: 'Optional bounded wait window in seconds (0 to 55, default: 0).'
         }
       },
       required: ['taskId', 'instruction'],

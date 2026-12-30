@@ -1,8 +1,8 @@
 {
   "schemaVersion": 2,
-  "asOf": "2026-11-13",
+  "asOf": "2026-12-30",
   "maxBatchSize": 4,
-  "defaultWaitSeconds": 20,
+  "defaultWaitSeconds": 0,
   "maxWaitSeconds": 55,
   "cliCapabilities": {
     "antigravity": {
@@ -77,11 +77,11 @@
         "normal": [
           { "cli": "pi", "model": null, "effort": null, "expectedFamily": "qwen" },
           { "cli": "kimi", "model": null, "effort": null, "expectedFamily": "moonshot" },
-          { "cli": "antigravity", "model": "gpt-oss-120b-medium", "effort": "medium", "expectedFamily": "openai-oss" }
+          { "cli": "antigravity", "model": "gemini-4-neon", "effort": "medium", "expectedFamily": "gemini" }
         ],
         "hard": [
           { "cli": "kimi", "model": null, "effort": null, "expectedFamily": "moonshot" },
-          { "cli": "antigravity", "model": "claude-opus-5-5-high", "effort": "high", "expectedFamily": "anthropic" },
+          { "cli": "antigravity", "model": "claude-opus-5-5", "effort": "high", "expectedFamily": "anthropic" },
           { "cli": "pi", "model": null, "effort": null, "expectedFamily": "qwen" }
         ]
       }
@@ -94,12 +94,12 @@
       "tiers": {
         "normal": [
           { "cli": "pi", "model": null, "effort": null, "expectedFamily": "qwen" },
-          { "cli": "antigravity", "model": "claude-sonnet-5-5-high", "effort": "high", "expectedFamily": "anthropic" },
+          { "cli": "antigravity", "model": "claude-sonnet-5-5", "effort": "high", "expectedFamily": "anthropic" },
           { "cli": "dsh", "model": null, "effort": null, "expectedFamily": "deepseek" },
           { "cli": "opencode", "model": null, "effort": null, "expectedFamily": "deepseek" }
         ],
         "hard": [
-          { "cli": "antigravity", "model": "claude-sonnet-5-5-high", "effort": "high", "expectedFamily": "anthropic" },
+          { "cli": "antigravity", "model": "claude-sonnet-5-5", "effort": "high", "expectedFamily": "anthropic" },
           { "cli": "pi", "model": null, "effort": null, "expectedFamily": "qwen" },
           { "cli": "dsh", "model": null, "effort": null, "expectedFamily": "deepseek" }
         ]
@@ -112,12 +112,12 @@
       "description": "负责核心状态机实现、跨模块复杂重构、安全加固与高难缺陷攻坚（主树独占租约 + team/<taskId> 独立分支）。",
       "tiers": {
         "normal": [
-          { "cli": "antigravity", "model": "claude-opus-5-5-high", "effort": "high", "expectedFamily": "anthropic" },
+          { "cli": "antigravity", "model": "claude-opus-5-5", "effort": "high", "expectedFamily": "anthropic" },
           { "cli": "kimi", "model": null, "effort": null, "expectedFamily": "moonshot" },
           { "cli": "pi", "model": null, "effort": null, "expectedFamily": "qwen" }
         ],
         "hard": [
-          { "cli": "antigravity", "model": "claude-opus-5-5-high", "effort": "high", "expectedFamily": "anthropic" },
+          { "cli": "antigravity", "model": "claude-opus-5-5", "effort": "high", "expectedFamily": "anthropic" },
           { "cli": "kimi", "model": null, "effort": null, "expectedFamily": "moonshot" },
           { "cli": "pi", "model": null, "effort": null, "expectedFamily": "qwen" }
         ]
@@ -131,14 +131,14 @@
       "description": "负责对目标写任务分支执行跨模型家族独立代码审查与安全审计（严格只读，自动避开目标分支谱系全部写任务与 attempt 家族，无异源候选时 fail-closed）。",
       "tiers": {
         "normal": [
-          { "cli": "antigravity", "model": "gpt-oss-120b-medium", "effort": "medium", "expectedFamily": "openai-oss" },
+          { "cli": "antigravity", "model": "gemini-4-neon", "effort": "medium", "expectedFamily": "gemini" },
           { "cli": "dsh", "model": null, "effort": null, "expectedFamily": "deepseek" },
           { "cli": "kimi", "model": null, "effort": null, "expectedFamily": "moonshot" },
-          { "cli": "antigravity", "model": "claude-sonnet-5-5-high", "effort": "high", "expectedFamily": "anthropic" }
+          { "cli": "antigravity", "model": "claude-sonnet-5-5", "effort": "high", "expectedFamily": "anthropic" }
         ],
         "hard": [
-          { "cli": "antigravity", "model": "claude-sonnet-5-5-high", "effort": "high", "expectedFamily": "anthropic" },
-          { "cli": "antigravity", "model": "gpt-oss-120b-medium", "effort": "medium", "expectedFamily": "openai-oss" },
+          { "cli": "antigravity", "model": "claude-sonnet-5-5", "effort": "high", "expectedFamily": "anthropic" },
+          { "cli": "antigravity", "model": "gemini-4-neon", "effort": "medium", "expectedFamily": "gemini" },
           { "cli": "kimi", "model": null, "effort": null, "expectedFamily": "moonshot" },
           { "cli": "dsh", "model": null, "effort": null, "expectedFamily": "deepseek" }
         ]
@@ -152,11 +152,11 @@
       "tiers": {
         "normal": [
           { "cli": "dsh", "model": null, "effort": null, "expectedFamily": "deepseek" },
-          { "cli": "antigravity", "model": "gpt-oss-120b-medium", "effort": "medium", "expectedFamily": "openai-oss" },
+          { "cli": "antigravity", "model": "gemini-4-neon", "effort": "medium", "expectedFamily": "gemini" },
           { "cli": "pi", "model": null, "effort": null, "expectedFamily": "qwen" }
         ],
         "hard": [
-          { "cli": "antigravity", "model": "claude-sonnet-5-5-high", "effort": "high", "expectedFamily": "anthropic" },
+          { "cli": "antigravity", "model": "claude-sonnet-5-5", "effort": "high", "expectedFamily": "anthropic" },
           { "cli": "kimi", "model": null, "effort": null, "expectedFamily": "moonshot" },
           { "cli": "dsh", "model": null, "effort": null, "expectedFamily": "deepseek" }
         ]

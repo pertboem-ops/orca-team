@@ -8,6 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resolveOrcaExecutable } from '../server/lib/orca-exec.mjs';
 import { loadTeamRolesConfig } from '../server/lib/probe.mjs';
 import { TOOLS } from '../server/team-mcp.mjs';
 
@@ -123,6 +124,7 @@ console.log('4. Checking config/team-roles.json v0.2 Cabinet invariants...');
 const rolesCfg = loadTeamRolesConfig();
 assert.equal(rolesCfg.schemaVersion, 2);
 assert.equal(rolesCfg.maxBatchSize, 4);
+assert.equal(rolesCfg.defaultWaitSeconds, 0, 'defaultWaitSeconds must be 0 for non-blocking dispatch');
 assert(rolesCfg.maxWaitSeconds <= 55, 'maxWaitSeconds must stay <= 55s');
 assert.equal(
   rolesCfg.cliCapabilities?.opencode?.supportsModelFlag,
@@ -177,4 +179,62 @@ for (const tool of TOOLS) {
   assertNoUnionTypes(tool.inputSchema, tool.name);
 }
 
-console.log('\n[VERIFY PASSED] All manifest, syntax, skill, v0.2 routing, and 9-tool MCP schema checks succeeded.');
+console.log('6. Checking live Orca CLI --help contract signatures (when installed)...');
+const orcaBin = resolveOrcaExecutable();
+if (orcaBin && existsSync(orcaBin)) {
+  const signatureChecks = [
+    { args: ['orchestration', 'run-show', '--help'], mustInclude: ['--id'] },
+    { args: ['orchestration', 'run-use', '--help'], mustInclude: ['--id'] },
+    { args: ['orchestration', 'check', '--help'], mustInclude: ['--terminal'] },
+    { args: ['orchestration', 'send', '--help'], mustInclude: ['--subject', '--body-file'] },
+    { args: ['orchestration', 'reply', '--help'], mustInclude: ['--id'] },
+    { args: ['orchestration', 'gate-resolve', '--help'], mustInclude: ['--id', '--resolution'] },
+    { args: ['orchestration', 'worker-start', '--help'], mustInclude: ['--spec-file'] }
+  ];
+  for (const chk of signatureChecks) {
+    const res = spawnSync(orcaBin, chk.args, { encoding: 'utf8', windowsHide: true });
+    assert.equal(res.status, 0, `Failed to read help for ${chk.args.join(' ')}: ${res.stderr}`);
+    const out = `${res.stdout || ''}\n${res.stderr || ''}`;
+    for (const token of chk.mustInclude) {
+      assert(
+        out.includes(token),
+        `Orca CLI drift detected: "${chk.args.join(' ')}" help is missing required flag "${token}"`
+      );
+    }
+  }
+  console.log(`   Verified ${signatureChecks.length} live Orca CLI --help signatures.`);
+
+  const modelsRes = spawnSync(
+    orcaBin,
+    ['agent', 'models', '--agent', 'antigravity', '--json'],
+    { encoding: 'utf8', windowsHide: true }
+  );
+  if (modelsRes.status === 0 && modelsRes.stdout) {
+    let parsedModels = null;
+    try {
+      parsedModels = JSON.parse(modelsRes.stdout);
+    } catch {}
+    if (parsedModels?.ok === true && Array.isArray(parsedModels.result?.models) && parsedModels.result.models.length > 0) {
+      const validIds = new Set(parsedModels.result.models.map((m) => m.id));
+      const checkedModels = new Set();
+      for (const [roleId, roleSpec] of Object.entries(rolesCfg.roles || {})) {
+        for (const [tierName, chain] of Object.entries(roleSpec.tiers || {})) {
+          for (const cand of chain) {
+            if (cand.cli === 'antigravity' && cand.model) {
+              assert(
+                validIds.has(cand.model),
+                `Retired/unknown antigravity model "${cand.model}" in ${roleId}.${tierName}; available: ${[...validIds].join(', ')}`
+              );
+              checkedModels.add(cand.model);
+            }
+          }
+        }
+      }
+      console.log(`   Verified ${checkedModels.size} live antigravity model IDs (${[...checkedModels].join(', ')}).`);
+    }
+  }
+} else {
+  console.log('   Skipped (local Orca executable not found on this host).');
+}
+
+console.log('\n[VERIFY PASSED] All manifest, syntax, skill, v0.3.0 routing, 9-tool MCP schema, and Orca CLI signature checks succeeded.');
